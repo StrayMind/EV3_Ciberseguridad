@@ -75,10 +75,12 @@ PORTADA = """<!doctype html>
 </ul>
 <h2>Buscar alumno</h2>
 <form action="/alumnos/buscar" method="get">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <input name="nombre" value="Ana"> <button type="submit">Buscar</button>
 </form>
 <h2>Acceso administrador</h2>
 <form action="/login" method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <input name="usuario" value="admin"> <input name="clave" type="password" value="">
   <button type="submit">Entrar</button>
 </form>
@@ -165,6 +167,8 @@ def antes_de_la_peticion():
     @brief Marca el inicio de la petición y cuenta los parámetros con patrones de ataque.
     """
     g.inicio = time.perf_counter()
+    # Token CSRF (double-submit cookie): el mismo valor viaja en una cookie y en el formulario.
+    g.csrf_token = request.cookies.get("csrf_token") or secrets.token_urlsafe(32)
     valores = list(request.args.values()) + list(request.form.values())
     for tipo, patron in PATRONES_ATAQUE.items():
         if any(patron.search(v) for v in valores):
@@ -183,6 +187,8 @@ def despues_de_la_peticion(respuesta):
     respuesta.headers["X-Content-Type-Options"] = "nosniff"
     respuesta.headers["X-Frame-Options"] = "DENY"
     respuesta.headers["Referrer-Policy"] = "no-referrer"
+    if "csrf_token" in g and request.cookies.get("csrf_token") != g.csrf_token:
+        respuesta.set_cookie("csrf_token", g.csrf_token, httponly=True, samesite="Strict")
     endpoint = request.url_rule.rule if request.url_rule else "desconocido"
     if endpoint != "/metrics":
         HTTP_PETICIONES.labels(request.method, endpoint, str(respuesta.status_code)).inc()
@@ -196,7 +202,7 @@ def portada():
     @brief Portada HTML con enlaces y formularios del sistema.
     @return Página HTML.
     """
-    return render_template_string(PORTADA, version=VERSION)
+    return render_template_string(PORTADA, version=VERSION, csrf_token=g.csrf_token)
 
 
 @app.route("/hello")
@@ -277,6 +283,11 @@ def login():
     @brief Valida las credenciales del administrador enviadas por formulario.
     @return JSON con el resultado; 401 si las credenciales no son válidas.
     """
+    token_form = request.form.get("csrf_token", "")
+    token_cookie = request.cookies.get("csrf_token", "")
+    if not token_cookie or not secrets.compare_digest(token_form.encode(), token_cookie.encode()):
+        return jsonify({"error": "Token CSRF inválido"}), 403
+
     usuario = request.form.get("usuario", "")[:64]
     clave = request.form.get("clave", "")[:128]
     claves = (f"ip:{request.remote_addr}", f"user:{usuario.lower()}")
