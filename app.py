@@ -5,22 +5,33 @@
 Además de las rutas de negocio, la app publica métricas para Prometheus en /metrics.
 Las métricas de seguridad (logins fallidos y peticiones sospechosas) se ven en Grafana.
 """
-import hashlib
 import os
 import re
+import secrets
 import sqlite3
+import threading
 import time
+from collections import defaultdict, deque
 
 from flask import Flask, Response, g, jsonify, render_template_string, request
+from markupsafe import escape
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
+from werkzeug.security import check_password_hash
 
 app = Flask(__name__)
 
 ## Clave de la aplicación y credenciales del administrador.
-SECRET_KEY = "SecureDev-2024-clave-super-secreta"
+SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 ADMIN_USUARIO = "admin"
-ADMIN_CLAVE_MD5 = "21232f297a57a5a743894a0e4a801fc3"
+## Hash PBKDF2-SHA256 (con sal y 600.000 iteraciones) de la clave del administrador.
+ADMIN_CLAVE_HASH = "pbkdf2:sha256:600000$RkYvV53icUcgSUF7$9c74de96c29e93a7ef9edef99fd759ccd9486b0feca0afcfde6468673b80531a"
 app.config["SECRET_KEY"] = SECRET_KEY
+
+## Protección contra fuerza bruta: máximo de fallos por ventana de tiempo (por IP y por usuario).
+MAX_INTENTOS = 5
+VENTANA_SEGUNDOS = 900
+_fallos = defaultdict(deque)
+_candado = threading.Lock()
 
 ## Versión desplegada: la inyecta el pipeline (1.0.<build>+<commit>). Sirve para la trazabilidad.
 VERSION = os.environ.get("APP_VERSION", "dev")
@@ -38,6 +49,7 @@ ALUMNOS_INICIALES = [
 HTTP_PETICIONES = Counter("http_requests_total", "Peticiones HTTP atendidas", ["method", "endpoint", "status"])
 HTTP_LATENCIA = Histogram("http_request_duration_seconds", "Duración de las peticiones HTTP", ["endpoint"])
 LOGIN_FALLIDOS = Counter("login_fallidos_total", "Intentos de inicio de sesión fallidos")
+LOGIN_BLOQUEADOS = Counter("login_bloqueados_total", "Intentos de login rechazados por exceso de fallos")
 LOGIN_EXITOSOS = Counter("login_exitosos_total", "Inicios de sesión correctos")
 SOSPECHOSAS = Counter("peticiones_sospechosas_total", "Peticiones con patrones de ataque", ["tipo"])
 APP_INFO = Gauge("app_info", "Versión desplegada de la aplicación", ["version"])
@@ -72,6 +84,45 @@ PORTADA = """<!doctype html>
 </form>
 </body>
 </html>"""
+
+
+def _segundos_bloqueo(*claves):
+    """!
+    @brief Calcula cuántos segundos faltan para que se libere el bloqueo de alguna clave.
+    @param claves Claves a revisar (por ejemplo «ip:1.2.3.4» y «user:admin»).
+    @return Segundos de espera restantes; 0 si ninguna clave está bloqueada.
+    """
+    ahora = time.monotonic()
+    espera = 0
+    with _candado:
+        for clave in claves:
+            cola = _fallos[clave]
+            while cola and ahora - cola[0] > VENTANA_SEGUNDOS:
+                cola.popleft()
+            if len(cola) >= MAX_INTENTOS:
+                espera = max(espera, int(VENTANA_SEGUNDOS - (ahora - cola[0])) + 1)
+    return espera
+
+
+def _registrar_fallo(*claves):
+    """!
+    @brief Anota un intento de login fallido para cada clave.
+    @param claves Claves a las que se suma el fallo.
+    """
+    ahora = time.monotonic()
+    with _candado:
+        for clave in claves:
+            _fallos[clave].append(ahora)
+
+
+def _limpiar_fallos(*claves):
+    """!
+    @brief Borra el historial de fallos tras un login correcto.
+    @param claves Claves a limpiar.
+    """
+    with _candado:
+        for clave in claves:
+            _fallos.pop(clave, None)
 
 
 def conectar():
@@ -128,6 +179,10 @@ def despues_de_la_peticion(respuesta):
     @param respuesta Respuesta que Flask enviará al cliente.
     @return La misma respuesta.
     """
+    respuesta.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'"
+    respuesta.headers["X-Content-Type-Options"] = "nosniff"
+    respuesta.headers["X-Frame-Options"] = "DENY"
+    respuesta.headers["Referrer-Policy"] = "no-referrer"
     endpoint = request.url_rule.rule if request.url_rule else "desconocido"
     if endpoint != "/metrics":
         HTTP_PETICIONES.labels(request.method, endpoint, str(respuesta.status_code)).inc()
@@ -150,8 +205,9 @@ def hello():
     @brief Saluda al usuario cuyo nombre llega en el parámetro de URL «name».
     @return Página HTML con el saludo.
     """
-    name = request.args.get("name", "visitante")
-    return f"<h1>Hola, {name}!</h1>"
+    name = request.args.get("name", "visitante")[:50]
+    # escape() convierte < > & " ' en entidades HTML: el navegador lo muestra como texto, no lo ejecuta.
+    return f"<h1>Hola, {escape(name)}!</h1>"
 
 
 @app.route("/health")
@@ -201,12 +257,17 @@ def buscar_alumnos():
     @brief Busca alumnos cuyo nombre contenga el texto del parámetro «nombre».
     @return JSON con los alumnos encontrados.
     """
-    nombre = request.args.get("nombre", "")
-    consulta = f"SELECT * FROM alumnos WHERE nombre LIKE '%{nombre}%'"
+    nombre = request.args.get("nombre", "")[:50]
+    # Consulta parametrizada: el valor viaja separado del SQL y nunca se interpreta como código.
+    # Los comodines propios de LIKE (% _) se escapan para que el usuario no los use como patrón.
+    patron = "%" + nombre.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
     try:
-        filas = conectar().execute(consulta).fetchall()
-    except sqlite3.Error as error:
-        return jsonify({"error": str(error), "consulta": consulta}), 500
+        filas = conectar().execute(
+            "SELECT * FROM alumnos WHERE nombre LIKE ? ESCAPE '\\' ORDER BY id", (patron,)
+        ).fetchall()
+    except sqlite3.Error:
+        app.logger.exception("Error al buscar alumnos")
+        return jsonify({"error": "Error interno"}), 500  # sin detalles internos ni la consulta
     return jsonify([dict(f) for f in filas])
 
 
@@ -216,11 +277,25 @@ def login():
     @brief Valida las credenciales del administrador enviadas por formulario.
     @return JSON con el resultado; 401 si las credenciales no son válidas.
     """
-    usuario = request.form.get("usuario", "")
-    clave = request.form.get("clave", "")
-    if usuario == ADMIN_USUARIO and hashlib.md5(clave.encode()).hexdigest() == ADMIN_CLAVE_MD5:
+    usuario = request.form.get("usuario", "")[:64]
+    clave = request.form.get("clave", "")[:128]
+    claves = (f"ip:{request.remote_addr}", f"user:{usuario.lower()}")
+
+    espera = _segundos_bloqueo(*claves)
+    if espera:
+        LOGIN_BLOQUEADOS.inc()
+        app.logger.warning("Login bloqueado por fuerza bruta (usuario '%s') desde %s", usuario, request.remote_addr)
+        respuesta = jsonify({"error": "Demasiados intentos. Intente más tarde."})
+        respuesta.status_code = 429
+        respuesta.headers["Retry-After"] = str(espera)
+        return respuesta
+
+    if usuario == ADMIN_USUARIO and check_password_hash(ADMIN_CLAVE_HASH, clave):
+        _limpiar_fallos(*claves)
         LOGIN_EXITOSOS.inc()
         return jsonify({"mensaje": "Bienvenido, administrador"})
+
+    _registrar_fallo(*claves)
     LOGIN_FALLIDOS.inc()
     app.logger.warning("Login fallido para el usuario '%s' desde %s", usuario, request.remote_addr)
     return jsonify({"error": "Credenciales inválidas"}), 401
@@ -238,4 +313,4 @@ def metrics():
 iniciar_db()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    app.run(host=os.environ.get("APP_HOST", "127.0.0.1"), port=5000, debug=False)
